@@ -45,7 +45,7 @@
 
   <a-scene
     id="ar-scene"
-    webxr="requiredFeatures: local-floor; optionalFeatures: dom-overlay; overlayElement: #hud;"
+    webxr="requiredFeatures: local; optionalFeatures: dom-overlay; overlayElement: #hud;"
     vr-mode-ui="enabled: false"
     renderer="alpha: true; colorManagement: true;">
 
@@ -59,7 +59,6 @@
     <a-camera id="ar-camera" position="0 0 0" look-controls="touchEnabled: false; magicWindowTrackingEnabled: true"></a-camera>
 
     <a-entity id="vps-world-root" visible="false">
-      <!-- 2Dアート用モデル (MapID: 153945) ＋ プログラムによるアニメーション -->
       <a-entity
         id="char-purousiro"
         gltf-model="#model-purousiro"
@@ -88,9 +87,8 @@
     let isRequesting = false;
     let isLocked = false;
     let mediaStream = null;
-    let savedImmersalData = null;
+    let capturedCamMatrix = null;
 
-    // 2D板ポリゴン用の最適化（裏側から見ても消えない両面描画＆透過抜け防止）
     document.getElementById('char-purousiro').addEventListener('model-loaded', (e) => {
       e.detail.model.traverse((node) => {
         if (node.isMesh || node.isSkinnedMesh) {
@@ -125,14 +123,19 @@
       if (!video.videoWidth) return;
       document.getElementById('start-btn').style.display = 'none';
       isLocked = false;
-      statusEl.textContent = "🔍 部屋を認識中（動かさず待機）...";
+      capturedCamMatrix = null;
+      statusEl.textContent = "🔍 部屋を認識中（スマホを動かさず待機）...";
 
+      // 1. 撮影した瞬間の画像を保存
       canvas.width = video.videoWidth;
       canvas.height = video.videoHeight;
       canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-      const base64Image = canvas.toDataURL('image/jpeg', 0.8).split(',')[1];
-      const focal = Math.max(canvas.width, canvas.height) * 0.8;
+      const base64Image = canvas.toDataURL('image/jpeg', 0.85).split(',')[1];
 
+      // 広角カメラの実測値に合わせた焦点距離係数(0.72)で奥行き誤差を補正
+      const focal = Math.max(canvas.width, canvas.height) * 0.72;
+
+      // 2. 通常カメラを停止してARCoreを起動
       if (mediaStream) {
         mediaStream.getTracks().forEach(t => t.stop());
         mediaStream = null;
@@ -153,12 +156,36 @@
         await initCamera();
       }
 
+      // 3. ARCoreが起動した直後の「撮影基準のカメラ姿勢」をロックして保存
+      await waitForInitialPose();
+
+      // 4. Immersalへ送信して位置計算
       await localizeImage(base64Image, canvas.width, canvas.height, focal);
+    }
+
+    // ARCore起動直後のカメラ姿勢が確定した瞬間を基準点として記録する
+    function waitForInitialPose() {
+      return new Promise((resolve) => {
+        const cam = document.getElementById('ar-camera').object3D;
+        let frames = 0;
+        const check = () => {
+          frames++;
+          cam.updateMatrixWorld(true);
+          const ready = cam.position.lengthSq() > 0 || cam.quaternion.x !== 0 || cam.quaternion.y !== 0 || frames >= 15;
+          if (ready && frames >= 5) {
+            capturedCamMatrix = cam.matrixWorld.clone();
+            resolve();
+          } else {
+            requestAnimationFrame(check);
+          }
+        };
+        requestAnimationFrame(check);
+      });
     }
 
     async function resetAndRelocalize() {
       isLocked = false;
-      savedImmersalData = null;
+      capturedCamMatrix = null;
       relocBtn.style.display = 'none';
       vpsWorldRoot.setAttribute('visible', false);
       hudEl.style.borderColor = "#f59e0b";
@@ -195,19 +222,14 @@
 
         if (data.error === "none" && data.success) {
           isLocked = true;
-          savedImmersalData = data;
 
-          statusEl.textContent = `✅ 認識成功！空間固定中...`;
-          debugEl.textContent = `MapID: ${data.map} (ARCoreモード: ${sceneEl.is('ar-mode')})`;
-
-          setTimeout(() => {
-            applyImmersalTransform(data);
-            vpsWorldRoot.setAttribute('visible', true);
-            hudEl.style.borderColor = "#10b981";
-            statusEl.style.color = "#34d399";
-            statusEl.textContent = `✅ 空間固定完了！歩き回れます`;
-            relocBtn.style.display = 'inline-block';
-          }, 400);
+          applyImmersalTransform(data);
+          vpsWorldRoot.setAttribute('visible', true);
+          hudEl.style.borderColor = "#10b981";
+          statusEl.style.color = "#34d399";
+          statusEl.textContent = `✅ 空間固定完了！歩き回れます`;
+          debugEl.textContent = `MapID: ${data.map} / 距離: ${Math.hypot(data.px, data.py, data.pz).toFixed(2)}m`;
+          relocBtn.style.display = 'inline-block';
         } else {
           statusEl.textContent = "⚠️ 認識できませんでした。もう一度押してください";
           debugEl.textContent = `error=${data.error}, success=${data.success}`;
@@ -226,6 +248,9 @@
 
     function applyImmersalTransform(data) {
       const cam = document.getElementById('ar-camera').object3D;
+      cam.updateMatrixWorld(true);
+      const baseCamMatrix = capturedCamMatrix || cam.matrixWorld;
+
       const m = new THREE.Matrix4();
       m.set(
         data.r00, data.r01, data.r02, data.px,
@@ -237,8 +262,7 @@
       const mapToCam = new THREE.Matrix4().multiplyMatrices(flipZ, m).multiply(flipZ);
       const camToMap = mapToCam.clone().invert();
 
-      cam.updateMatrixWorld(true);
-      const worldMatrix = new THREE.Matrix4().multiplyMatrices(cam.matrixWorld, camToMap);
+      const worldMatrix = new THREE.Matrix4().multiplyMatrices(baseCamMatrix, camToMap);
 
       const pos = new THREE.Vector3();
       const quat = new THREE.Quaternion();
