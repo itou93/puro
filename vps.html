@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-  <title>2Dアート空間固定＋アニメーション版</title>
+  <title>マルチマップ対応＋ARCore空間固定版</title>
   <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
   <script src="https://cdn.jsdelivr.net/gh/c-frame/aframe-extras@7.2.0/dist/aframe-extras.min.js"></script>
   <style>
@@ -27,6 +27,12 @@
     .btn {
       background: #10b981; color: #fff; border: none; border-radius: 8px;
       padding: 10px 18px; font-weight: bold; font-size: 14px; cursor: pointer; margin: 2px;
+      transition: opacity 0.2s;
+    }
+    .btn:disabled {
+      background: #64748b;
+      cursor: not-allowed;
+      opacity: 0.7;
     }
     .btn-sub { background: #475569; display: none; }
   </style>
@@ -37,13 +43,12 @@
   <canvas id="capture-canvas" style="display:none;"></canvas>
 
   <div id="hud">
-    <div id="status">準備完了：ボタンを押して部屋を映してください</div>
-    <div id="debug-log">待機中...</div>
-    <button id="start-btn" class="btn" onclick="startProcess()">📷 部屋を認識してAR開始</button>
-    <button id="reloc-btn" class="btn btn-sub" onclick="resetAndRelocalize()">🔄 位置を合わせ直す</button>
+    <div id="status">カメラを起動しています...</div>
+    <div id="debug-log">映像の準備完了までお待ちください</div>
+    <button id="start-btn" class="btn" onclick="startProcess()" disabled>⏳ カメラ準備中...</button>
+    <button id="reloc-btn" class="btn btn-sub" onclick="resetAndRelocalize()">🔄 別の場所・部屋を認識する</button>
   </div>
 
-  <!-- カメラが正常に映っていた local-floor に戻す -->
   <a-scene
     id="ar-scene"
     webxr="requiredFeatures: local-floor; optionalFeatures: dom-overlay; overlayElement: #hud;"
@@ -51,7 +56,10 @@
     renderer="alpha: true; colorManagement: true;">
 
     <a-assets>
-      <a-asset-item id="model-purousiro" src="maya/purousiro.glb"></a-asset-item>
+      <!-- 広い部屋のマップ1つ目 -->
+      <a-asset-item id="asset-map1" src="maya/purousiro.glb"></a-asset-item>
+      <!-- 広い部屋のマップ2つ目（ファイル名が決まったらここを書き換えてください） -->
+      <a-asset-item id="asset-map2" src="maya/purousiro2.glb"></a-asset-item>
     </a-assets>
 
     <a-entity light="type: ambient; color: #ffffff; intensity: 1.0;"></a-entity>
@@ -59,22 +67,49 @@
 
     <a-camera id="ar-camera" position="0 0 0" look-controls="touchEnabled: false; magicWindowTrackingEnabled: true"></a-camera>
 
+    <!-- 空間固定の親ノード（認識したマップの座標がここに適用される） -->
     <a-entity id="vps-world-root" visible="false">
+
+      <!-- マップ1用モデル (MapID: 153945) -->
       <a-entity
-        id="char-purousiro"
-        gltf-model="#model-purousiro"
+        id="entity-map1"
+        gltf-model="#asset-map1"
         position="0 0 0"
         rotation="0 0 0"
         scale="1 1 1"
+        visible="false"
         animation__float="property: position; from: 0 0 0; to: 0 0.08 0; dir: alternate; dur: 2000; easing: easeInOutSine; loop: true"
         animation__sway="property: rotation; from: 0 -4 0; to: 0 4 0; dir: alternate; dur: 3200; easing: easeInOutSine; loop: true">
       </a-entity>
+
+      <!-- マップ2用モデル（2つ目のマップID用） -->
+      <a-entity
+        id="entity-map2"
+        gltf-model="#asset-map2"
+        position="0 0 0"
+        rotation="0 0 0"
+        scale="1 1 1"
+        visible="false"
+        animation__float="property: position; from: 0 0 0; to: 0 0.08 0; dir: alternate; dur: 2000; easing: easeInOutSine; loop: true"
+        animation__sway="property: rotation; from: 0 -4 0; to: 0 4 0; dir: alternate; dur: 3200; easing: easeInOutSine; loop: true">
+      </a-entity>
+
     </a-entity>
   </a-scene>
 
   <script>
     const DEVELOPER_TOKEN = "64e94096aa570f86962c78e6804785f377c45317b8f1c5836c3470c73f3d105f";
-    const TARGET_MAP_ID = 153945;
+
+    // =========================================================================
+    // 【拡張用設定テーブル】ここにマップIDと表示するモデルの対応を追加していく
+    // =========================================================================
+    const MAPS_CONFIG = {
+      153945: { roomName: "大部屋（エリアA）", entityId: "entity-map1", is2D: true },
+      153946: { roomName: "大部屋（エリアB）", entityId: "entity-map2", is2D: true }
+      // 将来的に他の部屋を統合するときはここに追記するだけ：
+      // 153943: { roomName: "部屋1", entityId: "char-room1", is2D: false },
+      // 153942: { roomName: "電算室", entityId: "char-densan", is2D: false }
+    };
 
     const sceneEl = document.getElementById('ar-scene');
     const video = document.getElementById('camera-video');
@@ -83,35 +118,66 @@
     const debugEl = document.getElementById('debug-log');
     const hudEl = document.getElementById('hud');
     const vpsWorldRoot = document.getElementById('vps-world-root');
+    const startBtn = document.getElementById('start-btn');
     const relocBtn = document.getElementById('reloc-btn');
 
     let isRequesting = false;
     let isLocked = false;
     let mediaStream = null;
 
-    document.getElementById('char-purousiro').addEventListener('model-loaded', (e) => {
-      e.detail.model.traverse((node) => {
-        if (node.isMesh || node.isSkinnedMesh) {
-          node.frustumCulled = false;
-          if (node.material) {
-            node.material.side = THREE.DoubleSide;
-            node.material.alphaTest = 0.05;
-            node.material.needsUpdate = true;
+    // 登録された全モデルの自動最適化（2D両面化・透過抜け防止 / 3D骨格カリング防止）
+    Object.values(MAPS_CONFIG).forEach(cfg => {
+      const el = document.getElementById(cfg.entityId);
+      if (!el) return;
+      el.addEventListener('model-loaded', (e) => {
+        e.detail.model.traverse((node) => {
+          if (node.isMesh || node.isSkinnedMesh) {
+            node.frustumCulled = false;
+            if (cfg.is2D && node.material) {
+              node.material.side = THREE.DoubleSide;
+              node.material.alphaTest = 0.05;
+              node.material.needsUpdate = true;
+            }
           }
-        }
+        });
       });
     });
 
+    // カメラを起動し、実際に映像フレームが届くまで待ってからボタンを押せるようにする
     async function initCamera() {
+      startBtn.disabled = true;
+      startBtn.textContent = "⏳ カメラ準備中...";
+      startBtn.style.display = 'inline-block';
+
       if (mediaStream) {
         mediaStream.getTracks().forEach(t => t.stop());
       }
       video.style.display = 'block';
+
       mediaStream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false
       });
       video.srcObject = mediaStream;
+
+      // 映像の最初のフレームが描画されるのを確実に待機（暗転中の誤撮影を防止）
+      await new Promise((resolve) => {
+        if (video.readyState >= 2) {
+          resolve();
+        } else {
+          video.onloadeddata = () => resolve();
+        }
+      });
+
+      // ピントと露出が安定するまでさらに0.3秒待機してからボタンを有効化
+      setTimeout(() => {
+        if (!isLocked) {
+          startBtn.disabled = false;
+          startBtn.textContent = "📷 部屋を認識してAR開始";
+          statusEl.textContent = "準備完了：ボタンを押して部屋を映してください";
+          debugEl.textContent = `待機中（登録マップ数: ${Object.keys(MAPS_CONFIG).length}）`;
+        }
+      }, 300);
     }
 
     initCamera().catch(err => {
@@ -120,10 +186,10 @@
     });
 
     async function startProcess() {
-      if (!video.videoWidth) return;
-      document.getElementById('start-btn').style.display = 'none';
+      if (!video.videoWidth || startBtn.disabled) return;
+      startBtn.style.display = 'none';
       isLocked = false;
-      statusEl.textContent = "🔍 部屋を認識中（動かさず待機）...";
+      statusEl.textContent = "🔍 部屋を認識中（スマホを動かさず待機）...";
 
       canvas.width = video.videoWidth;
       canvas.height = video.videoHeight;
@@ -158,28 +224,46 @@
       isLocked = false;
       relocBtn.style.display = 'none';
       vpsWorldRoot.setAttribute('visible', false);
+      hideAllModels();
       hudEl.style.borderColor = "#f59e0b";
       statusEl.style.color = "#fbbf24";
+      statusEl.textContent = "カメラを再起動しています...";
 
       if (sceneEl.is('ar-mode')) {
         await sceneEl.exitVR();
       }
       await initCamera();
+    }
 
-      statusEl.textContent = "部屋を映して「AR開始」を押してください";
-      document.getElementById('start-btn').style.display = 'inline-block';
+    function hideAllModels() {
+      Object.values(MAPS_CONFIG).forEach(cfg => {
+        const el = document.getElementById(cfg.entityId);
+        if (el) el.setAttribute('visible', false);
+      });
+    }
+
+    function showDetectedMapModel(mapId) {
+      hideAllModels();
+      const target = MAPS_CONFIG[mapId];
+      if (target) {
+        const el = document.getElementById(target.entityId);
+        if (el) el.setAttribute('visible', true);
+      }
     }
 
     async function localizeImage(base64Image, width, height, focal) {
       if (isRequesting || isLocked) return;
       isRequesting = true;
 
+      // MAPS_CONFIGに登録された全マップIDを同時に送信して照合する
+      const mapIdsPayload = Object.keys(MAPS_CONFIG).map(id => ({ id: Number(id) }));
+
       const payload = {
         token: DEVELOPER_TOKEN,
         fx: focal, fy: focal,
         ox: width / 2, oy: height / 2,
         b64: base64Image,
-        mapIds: [{ id: TARGET_MAP_ID }]
+        mapIds: mapIdsPayload
       };
 
       try {
@@ -192,16 +276,19 @@
 
         if (data.error === "none" && data.success) {
           isLocked = true;
+          const roomInfo = MAPS_CONFIG[data.map];
+          const label = roomInfo ? roomInfo.roomName : `MapID:${data.map}`;
 
-          statusEl.textContent = `✅ 認識成功！空間固定中...`;
+          statusEl.textContent = `✅ 【${label}】を認識！空間固定中...`;
           debugEl.textContent = `MapID: ${data.map} / 距離: ${Math.hypot(data.px, data.py, data.pz).toFixed(2)}m`;
 
           setTimeout(() => {
             applyImmersalTransform(data);
+            showDetectedMapModel(data.map);
             vpsWorldRoot.setAttribute('visible', true);
             hudEl.style.borderColor = "#10b981";
             statusEl.style.color = "#34d399";
-            statusEl.textContent = `✅ 空間固定完了！歩き回れます`;
+            statusEl.textContent = `✅ 【${label}】空間固定完了！歩き回れます`;
             relocBtn.style.display = 'inline-block';
           }, 400);
         } else {
@@ -211,7 +298,6 @@
             await sceneEl.exitVR();
           }
           await initCamera();
-          document.getElementById('start-btn').style.display = 'inline-block';
         }
       } catch (e) {
         debugEl.textContent = `通信エラー: ${e.message}`;
